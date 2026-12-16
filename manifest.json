@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "id": "newtorob.atlas",
+  "name": "Atlas",
+  "version": "1.0.0",
+  "author": "Rob Newton",
+  "license": "AGPL-3.0",
+  "description": "Live interactive RAM, CPU, GPU memory, and Disk I/O treemap for Omarchy. Grouped by Hyprland workspace and app with live ScreencopyView window previews, listening ports, click-to-focus, and safe SIGSTOP freeze/thaw.",
+  "kinds": [
+    "bar-widget",
+    "overlay"
+  ],
+  "entryPoints": {
+    "barWidget": "Widget.qml",
+    "overlay": "AtlasOverlay.qml"
+  },
+  "barWidget": {
+    "displayName": "Atlas",
+    "description": "Living system treemap in the Omarchy bar. Left-click opens the live treemap overlay; right-click thaws frozen apps (or opens CPU view); middle-click opens GPU memory view.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "showLabel": true,
+      "defaultMetric": "ram",
+      "refreshIntervalMs": 1500,
+      "showSystemProcs": true
+    },
+    "schema": [
+      {
+        "key": "showLabel",
+        "type": "boolean",
+        "label": "Show live summary in the bar",
+        "defaultValue": true,
+        "description": "Off shows only the compact treemap glyph (and frozen badge if any apps are frozen)."
+      },
+      {
+        "key": "defaultMetric",
+        "type": "enum",
+        "label": "Default treemap view",
+        "options": [
+          "ram",
+          "cpu",
+          "gpu",
+          "io"
+        ],
+        "defaultValue": "ram"
+      },
+      {
+        "key": "refreshIntervalMs",
+        "type": "integer",
+        "label": "Live refresh interval (ms)",
+        "min": 750,
+        "max": 5000,
+        "step": 250,
+        "defaultValue": 1500
+      },
+      {
+        "key": "showSystemProcs",
+        "type": "boolean",
+        "label": "Include protected system processes",
+        "defaultValue": true,
+        "description": "Show Hyprland, omarchy-shell, and system daemons in the treemap (always protected from freeze/kill)."
+      }
+    ]
+  },
+  "keepLoaded": true
+}
