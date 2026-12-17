@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""Stateless Linux telemetry & verified process signaling helper for Atlas.
+"""Linux telemetry & verified process signaling helper for Atlas.
 
 Reads /proc, /sys/class/power_supply, /sys/class/hwmon, hyprctl clients -j,
-and ss -tlnp. Never writes temporary files, never elevates privileges, and
-verifies both UID ownership and /proc/<pid>/stat starttime before sending
-SIGSTOP / SIGCONT / SIGTERM.
+and ss -tlnpH. Never elevates privileges, never writes to shared temp
+directories, binds verification and signaling to one Linux kernel pidfd
+handle, and persists only Atlas-owned frozen process specs inside the
+owner-only (~/.local/state/omarchy-atlas, 0700) state directory so unload
+cleanup only resumes processes Atlas froze and stays coordinated with any
+in-flight freeze job.
 """
 
+import fcntl
 import glob
 import json
 import os
 import re
+import select
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -44,6 +50,214 @@ PORT_PID_RE = re.compile(r'pid=(\d+)')
 DRM_MEM_RE = re.compile(r'^drm-(?:resident|memory)-[^:]+:\s*([0-9.]+)\s*(KiB|MiB|GiB|B)?', re.I)
 DRM_ENG_RE = re.compile(r'^drm-engine-[^:]+:\s*(\d+)\s*ns', re.I)
 DRM_CID_RE = re.compile(r'^drm-client-id:\s*(\S+)', re.I)
+SPEC_RE = re.compile(r'^(\d+):(\d+)$')
+SESSION_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
+
+MAX_OWNED_STATE_BYTES = 131072
+MAX_CLOSED_SESSIONS = 32
+
+ABORT_REQUESTED = False
+
+
+def _handle_abort_signal(_signum, _frame):
+    global ABORT_REQUESTED
+    ABORT_REQUESTED = True
+
+
+def state_dir_path():
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    return os.path.join(home, ".local", "state", "omarchy-atlas")
+
+
+def owned_state_path():
+    return os.path.join(state_dir_path(), "owned-frozen.json")
+
+
+def owned_lock_path():
+    return os.path.join(state_dir_path(), "owned-frozen.lock")
+
+
+def ensure_private_state_dir():
+    """Ensure ~/.local/state/omarchy-atlas exists as a real 0700 dir owned by us."""
+    sdir = state_dir_path()
+    my_uid = os.getuid()
+    os.makedirs(sdir, mode=0o700, exist_ok=True)
+    st = os.lstat(sdir)
+    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        raise RuntimeError("Atlas state directory is not a regular directory")
+    if st.st_uid != my_uid:
+        raise RuntimeError("Atlas state directory is not owned by current user")
+    if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+        os.chmod(sdir, 0o700)
+    return sdir
+
+
+def open_owned_lock():
+    """Acquire an exclusive flock inside the verified private state directory."""
+    ensure_private_state_dir()
+    lpath = owned_lock_path()
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(lpath, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise RuntimeError("Atlas lock file is not a regular user-owned file")
+        if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def close_owned_lock(fd):
+    if fd < 0:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def parse_valid_spec(spec):
+    if not isinstance(spec, str):
+        return None
+    m = SPEC_RE.match(spec.strip())
+    if not m:
+        return None
+    pid = int(m.group(1))
+    start = int(m.group(2))
+    if pid <= 1:
+        return None
+    return pid, start
+
+
+def read_owned_state_safe(strict=False):
+    """Read owned-frozen.json safely without following symlinks (bounded read)."""
+    path = owned_state_path()
+    my_uid = os.getuid()
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return set(), []
+    except OSError:
+        if strict:
+            raise
+        return set(), []
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid:
+            if strict:
+                raise RuntimeError("owned-frozen.json is not a regular user-owned file")
+            return set(), []
+        if st.st_size > MAX_OWNED_STATE_BYTES:
+            if strict:
+                raise RuntimeError("owned-frozen.json exceeds size bound")
+            return set(), []
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+            fd = -1
+            raw = f.read(MAX_OWNED_STATE_BYTES + 1)
+        if len(raw) > MAX_OWNED_STATE_BYTES:
+            return set(), []
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return set(), []
+        owned = set()
+        raw_owned = data.get("owned")
+        if isinstance(raw_owned, list):
+            for item in raw_owned:
+                if isinstance(item, str) and parse_valid_spec(item) is not None:
+                    owned.add(item.strip())
+        closed = []
+        raw_closed = data.get("closedSessions")
+        if isinstance(raw_closed, list):
+            for s in raw_closed[-MAX_CLOSED_SESSIONS:]:
+                if isinstance(s, str) and SESSION_RE.match(s):
+                    closed.append(s)
+        return owned, closed
+    except (ValueError, json.JSONDecodeError):
+        return set(), []
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def write_owned_state_atomic(owned_set, closed_sessions):
+    """Atomically write owned-frozen.json (0600) inside the verified 0700 state dir."""
+    sdir = ensure_private_state_dir()
+    target = owned_state_path()
+    my_uid = os.getuid()
+
+    # Refuse to replace a non-regular entry (symlink/directory/FIFO) at target.
+    try:
+        tst = os.lstat(target)
+        if not stat.S_ISREG(tst.st_mode) or stat.S_ISLNK(tst.st_mode) or tst.st_uid != my_uid:
+            raise RuntimeError("Refusing to overwrite non-regular owned-frozen.json")
+    except FileNotFoundError:
+        pass
+
+    payload = json.dumps(
+        {
+            "owned": sorted(owned_set),
+            "closedSessions": list(closed_sessions[-MAX_CLOSED_SESSIONS:]),
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    tmp_path = None
+    tmp_fd = -1
+    pid = os.getpid()
+    for attempt in range(8):
+        cand = os.path.join(sdir, f".owned-frozen.{pid}.{time.time_ns()}.{attempt}.tmp")
+        try:
+            tmp_fd = os.open(
+                cand,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+            )
+            tmp_path = cand
+            break
+        except FileExistsError:
+            continue
+    if tmp_fd < 0 or tmp_path is None:
+        raise RuntimeError("Could not allocate atomic state file")
+
+    try:
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            n = os.write(tmp_fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        os.close(tmp_fd)
+        tmp_fd = -1
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_fd >= 0:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def read_text(path, limit=65536):
@@ -335,6 +549,7 @@ def sample_command():
     cpu_temp = read_cpu_temp()
     clients = read_hypr_clients()
     ports_by_pid = read_listening_ports()
+    owned_frozen_set, _ = read_owned_state_safe(strict=False)
 
     # Map Hyprland windows by root PID
     win_by_pid = {}
@@ -446,9 +661,10 @@ def sample_command():
                 "pidCount": 0,
                 "stoppedCount": 0,
                 "ports": set(),
-                "targets": [],        # list of "pid:starttime" safe to signal
-                "frozenTargets": [],  # subset currently in kernel state 'T'
-                "topProcs": [],       # (ramKb, pid, comm, state)
+                "targets": [],            # list of "pid:starttime" safe to signal
+                "frozenTargets": [],      # subset currently in kernel state 'T'
+                "ownedFrozenTargets": [], # subset frozen by Atlas
+                "topProcs": [],           # (ramKb, pid, comm, state)
             }
             groups[gkey] = grp
 
@@ -467,6 +683,8 @@ def sample_command():
             grp["targets"].append(spec)
             if st["state"] == "T":
                 grp["frozenTargets"].append(spec)
+                if spec in owned_frozen_set:
+                    grp["ownedFrozenTargets"].append(spec)
         if pid in ports_by_pid:
             grp["ports"].update(ports_by_pid[pid])
         grp["topProcs"].append((pss_kb, pid, comm[:24], st["state"]))
@@ -481,8 +699,10 @@ def sample_command():
             {"pid": p, "comm": c, "ramMb": round(rk / 1024.0, 1), "stopped": st == "T"}
             for rk, p, c, st in grp["topProcs"][:4]
         ]
-        # Treat any group with stopped user processes as frozen so recovery stays visible even if partial.
+        # Treat any group with stopped user processes as frozen in the tile view,
+        # while tracking Atlas-owned freezes separately for Thaw All / unload cleanup.
         frozen = (len(grp["frozenTargets"]) > 0)
+        owned_frozen = (len(grp["ownedFrozenTargets"]) > 0)
         items.append({
             "key": grp["key"],
             "name": grp["name"],
@@ -492,6 +712,7 @@ def sample_command():
             "windowAddress": grp["windowAddress"],
             "protected": grp["protected"],
             "frozen": frozen,
+            "ownedFrozen": owned_frozen,
             "stoppedCount": grp["stoppedCount"],
             "ramMb": round(grp["ramKb"] / 1024.0, 1),
             "ticks": grp["ticks"],
@@ -502,12 +723,24 @@ def sample_command():
             "ports": sorted(grp["ports"])[:8],
             "targets": grp["targets"],
             "frozenTargets": grp["frozenTargets"],
+            "ownedFrozenTargets": grp["ownedFrozenTargets"],
             "topProcs": top4,
         })
 
     # Keep up to 24 most significant blocks so the treemap stays crisp and legible
-    items.sort(key=lambda x: (1 if x["frozen"] else 0, x["ramMb"] + x["gpuMb"]), reverse=True)
+    items.sort(key=lambda x: (1 if x["ownedFrozen"] else 0, 1 if x["frozen"] else 0, x["ramMb"] + x["gpuMb"]), reverse=True)
     items = items[:24]
+
+    # Live Atlas-owned specs (survives even if a frozen group is outside top 24)
+    live_owned = []
+    for spec in sorted(owned_frozen_set):
+        parsed = parse_valid_spec(spec)
+        if not parsed:
+            continue
+        opid, ostart = parsed
+        ost = procs.get(opid)
+        if ost and ost["starttime"] == ostart and ost["uid"] == my_uid:
+            live_owned.append(spec)
 
     payload = {
         "tsMs": now_ms,
@@ -518,6 +751,7 @@ def sample_command():
         "mem": meminfo,
         "battery": battery,
         "cpuTempC": cpu_temp,
+        "ownedFrozen": live_owned,
         "groups": items,
     }
     sys.stdout.write(json.dumps(payload, separators=(",", ":")))
@@ -537,14 +771,13 @@ def read_pidfd_pid(pidfd):
     return -1
 
 
-def signal_via_pidfd(spec, action, sig, my_uid, my_pid, my_ppid):
+def signal_via_pidfd(spec, action, sig, my_uid, my_pid, my_ppid, owned_set=None, before_stop_cb=None):
     """Bind verification and signaling to one kernel pidfd handle (zero PID-reuse TOCTOU)."""
-    parts = spec.split(":", 1)
-    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+    parsed = parse_valid_spec(spec)
+    if parsed is None:
         return "failed"
-    pid = int(parts[0])
-    expected_start = int(parts[1])
-    if pid <= 1 or pid in (my_pid, my_ppid):
+    pid, expected_start = parsed
+    if pid in (my_pid, my_ppid):
         return "failed"
 
     pidfd = -1
@@ -576,6 +809,20 @@ def signal_via_pidfd(spec, action, sig, my_uid, my_pid, my_ppid):
         if uid != my_uid or is_protected_comm(st["comm"]):
             return "failed"
 
+        if action == "stop":
+            # Never claim ownership of a process already stopped externally
+            # (e.g. Ctrl+Z job control 'T' or debugger trace 't').
+            if st["state"] in ("T", "t"):
+                if owned_set is not None and spec in owned_set:
+                    return "confirmed"
+                return "skipped"
+            if ABORT_REQUESTED:
+                return "aborted"
+            # Persist ownership BEFORE signaling SIGSTOP so even an abrupt
+            # SIGKILL mid-loop leaves every signaled process recoverable.
+            if before_stop_cb is not None:
+                before_stop_cb(spec)
+
         try:
             signal.pidfd_send_signal(pidfd, sig)
             # If terminating a stopped process, wake the exact same handle so
@@ -598,7 +845,96 @@ def signal_via_pidfd(spec, action, sig, my_uid, my_pid, my_ppid):
                 pass
 
 
-def signal_command(action, specs):
+def wait_for_active_stop(wait_pid, expected_session, my_uid):
+    """Verify an in-flight Atlas stop helper via pidfd, ask it to abort, and wait for exit."""
+    if wait_pid <= 1 or wait_pid == os.getpid() or not expected_session:
+        return
+    pidfd = -1
+    try:
+        try:
+            pidfd = os.pidfd_open(wait_pid, 0)
+        except OSError:
+            return
+
+        if read_pidfd_pid(pidfd) != wait_pid:
+            return
+        if read_proc_uid(wait_pid) != my_uid:
+            return
+        raw_cmd = read_text(f"/proc/{wait_pid}/cmdline", 4096)
+        if read_pidfd_pid(pidfd) != wait_pid:
+            return
+
+        argv = [part for part in raw_cmd.split("\x00") if part]
+        self_real = os.path.realpath(__file__)
+        has_probe = False
+        for arg in argv[:4]:
+            if os.path.basename(arg) == "probe.py":
+                try:
+                    if os.path.realpath(arg) == self_real:
+                        has_probe = True
+                        break
+                except OSError:
+                    pass
+        has_stop = ("signal" in argv and "stop" in argv)
+        has_session = False
+        for idx, arg in enumerate(argv):
+            if arg == "--session" and idx + 1 < len(argv) and argv[idx + 1] == expected_session:
+                has_session = True
+                break
+        if not (has_probe and has_stop and has_session):
+            return
+
+        try:
+            signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN)
+        deadline = time.monotonic() + 3.0
+        while True:
+            rem_ms = int((deadline - time.monotonic()) * 1000)
+            if rem_ms <= 0:
+                break
+            events = poller.poll(rem_ms)
+            if events:
+                break
+    finally:
+        if pidfd >= 0:
+            try:
+                os.close(pidfd)
+            except OSError:
+                pass
+
+
+def owned_command():
+    """Return live Atlas-owned frozen specs and prune any already-exited PIDs."""
+    my_uid = os.getuid()
+    lock_fd = -1
+    try:
+        lock_fd = open_owned_lock()
+        owned, closed = read_owned_state_safe(strict=True)
+        live = set()
+        for spec in owned:
+            parsed = parse_valid_spec(spec)
+            if not parsed:
+                continue
+            pid, expected_start = parsed
+            st = parse_proc_stat(pid)
+            if st and st["starttime"] == expected_start and read_proc_uid(pid) == my_uid:
+                live.add(spec)
+        if live != owned:
+            write_owned_state_atomic(live, closed)
+        sys.stdout.write(json.dumps({"ok": True, "owned": sorted(live)}, separators=(",", ":")))
+    except Exception:
+        sys.stdout.write(json.dumps({"ok": False, "owned": []}, separators=(",", ":")))
+    finally:
+        close_owned_lock(lock_fd)
+
+
+def signal_command(action, specs, session_id=None):
     sig_map = {
         "stop": signal.SIGSTOP,
         "cont": signal.SIGCONT,
@@ -606,8 +942,14 @@ def signal_command(action, specs):
     }
     sig = sig_map.get(action)
     if sig is None:
-        sys.stdout.write(json.dumps({"ok": False, "error": "invalid action", "confirmed": [], "gone": [], "failed": []}))
+        sys.stdout.write(json.dumps({"ok": False, "error": "invalid action", "confirmed": [], "gone": [], "failed": [], "skipped": [], "owned": []}))
         return
+
+    if session_id is not None and not SESSION_RE.match(session_id):
+        session_id = None
+
+    if action == "stop":
+        signal.signal(signal.SIGTERM, _handle_abort_signal)
 
     my_uid = os.getuid()
     my_pid = os.getpid()
@@ -616,28 +958,177 @@ def signal_command(action, specs):
     confirmed = []
     gone = []
     failed = []
+    skipped = []
     seen = set()
 
-    for raw_spec in specs:
-        spec = raw_spec.strip()
-        if not spec or spec in seen:
-            continue
-        seen.add(spec)
-        outcome = signal_via_pidfd(spec, action, sig, my_uid, my_pid, my_ppid)
-        if outcome == "confirmed":
-            confirmed.append(spec)
-        elif outcome == "gone":
-            gone.append(spec)
-        else:
-            failed.append(spec)
+    lock_fd = -1
+    owned = set()
+    try:
+        lock_fd = open_owned_lock()
+        owned, closed = read_owned_state_safe(strict=True)
 
-    sys.stdout.write(json.dumps({
-        "ok": True,
-        "action": action,
-        "confirmed": confirmed,
-        "gone": gone,
-        "failed": failed,
-    }, separators=(",", ":")))
+        if action == "stop" and (ABORT_REQUESTED or (session_id and session_id in closed)):
+            sys.stdout.write(json.dumps({
+                "ok": False,
+                "aborted": True,
+                "action": action,
+                "confirmed": [],
+                "gone": [],
+                "failed": [],
+                "skipped": [],
+                "owned": sorted(owned),
+            }, separators=(",", ":")))
+            return
+
+        dirty = False
+
+        def persist_before_stop(target_spec):
+            nonlocal dirty
+            if target_spec not in owned:
+                owned.add(target_spec)
+                write_owned_state_atomic(owned, closed)
+                dirty = False
+
+        try:
+            for raw_spec in specs:
+                if action == "stop" and ABORT_REQUESTED:
+                    break
+                spec = raw_spec.strip()
+                if not spec or spec in seen:
+                    continue
+                seen.add(spec)
+
+                was_owned = (spec in owned)
+                outcome = signal_via_pidfd(
+                    spec,
+                    action,
+                    sig,
+                    my_uid,
+                    my_pid,
+                    my_ppid,
+                    owned_set=owned,
+                    before_stop_cb=persist_before_stop if action == "stop" else None,
+                )
+                if outcome == "aborted":
+                    break
+                elif outcome == "confirmed":
+                    confirmed.append(spec)
+                    if action in ("cont", "term") and spec in owned:
+                        owned.discard(spec)
+                        dirty = True
+                elif outcome == "gone":
+                    gone.append(spec)
+                    if action == "stop" and not was_owned and spec in owned:
+                        owned.discard(spec)
+                        dirty = True
+                    elif action in ("cont", "term") and spec in owned:
+                        owned.discard(spec)
+                        dirty = True
+                elif outcome == "skipped":
+                    skipped.append(spec)
+                else:
+                    failed.append(spec)
+                    if action == "stop" and not was_owned and spec in owned:
+                        owned.discard(spec)
+                        dirty = True
+                    # On failed cont/term, never drop an existing owned entry and
+                    # never add an externally-stopped process into owned.
+        finally:
+            if dirty:
+                write_owned_state_atomic(owned, closed)
+
+        sys.stdout.write(json.dumps({
+            "ok": True,
+            "aborted": bool(action == "stop" and ABORT_REQUESTED),
+            "action": action,
+            "confirmed": confirmed,
+            "gone": gone,
+            "failed": failed,
+            "skipped": skipped,
+            "owned": sorted(owned),
+        }, separators=(",", ":")))
+    except Exception:
+        sys.stdout.write(json.dumps({
+            "ok": False,
+            "action": action,
+            "confirmed": confirmed,
+            "gone": gone,
+            "failed": failed,
+            "skipped": skipped,
+            "owned": sorted(owned),
+        }, separators=(",", ":")))
+    finally:
+        close_owned_lock(lock_fd)
+
+
+def thaw_owned_command(session_id=None, wait_pid=0):
+    """Resume ONLY Atlas-owned freezes, coordinated with any in-flight stop job."""
+    my_uid = os.getuid()
+    my_pid = os.getpid()
+    my_ppid = os.getppid()
+
+    if session_id is not None and not SESSION_RE.match(session_id):
+        session_id = None
+
+    if wait_pid > 1 and session_id:
+        wait_for_active_stop(wait_pid, session_id, my_uid)
+
+    confirmed = []
+    gone = []
+    failed = []
+
+    lock_fd = -1
+    owned = set()
+    try:
+        lock_fd = open_owned_lock()
+        owned, closed = read_owned_state_safe(strict=True)
+
+        # Fence off the unloading session immediately so any slow-starting stop
+        # job from that session aborts before signaling a single process.
+        if session_id and session_id not in closed:
+            closed.append(session_id)
+            closed = closed[-MAX_CLOSED_SESSIONS:]
+            write_owned_state_atomic(owned, closed)
+
+        dirty = False
+        try:
+            for spec in sorted(owned):
+                outcome = signal_via_pidfd(spec, "cont", signal.SIGCONT, my_uid, my_pid, my_ppid)
+                if outcome == "confirmed":
+                    confirmed.append(spec)
+                    owned.discard(spec)
+                    dirty = True
+                elif outcome == "gone":
+                    gone.append(spec)
+                    owned.discard(spec)
+                    dirty = True
+                else:
+                    # Keep failed targets persisted so the next Atlas instance
+                    # surfaces them for recovery.
+                    failed.append(spec)
+        finally:
+            if dirty:
+                write_owned_state_atomic(owned, closed)
+
+        sys.stdout.write(json.dumps({
+            "ok": True,
+            "action": "thaw-owned",
+            "confirmed": confirmed,
+            "gone": gone,
+            "failed": failed,
+            "owned": sorted(owned),
+        }, separators=(",", ":")))
+    except Exception:
+        sys.stdout.write(json.dumps({
+            "ok": False,
+            "action": "thaw-owned",
+            "confirmed": confirmed,
+            "gone": gone,
+            "failed": failed,
+            "owned": sorted(owned),
+        }, separators=(",", ":")))
+    finally:
+        close_owned_lock(lock_fd)
 
 
 def main():
@@ -646,14 +1137,39 @@ def main():
     cmd = sys.argv[1]
     if cmd == "sample":
         sample_command()
+    elif cmd == "owned":
+        owned_command()
     elif cmd == "signal" and len(sys.argv) >= 4:
         action = sys.argv[2]
-        if sys.argv[3] == "-":
+        args = sys.argv[3:]
+        session_id = None
+        if len(args) >= 2 and args[0] == "--session":
+            session_id = args[1]
+            args = args[2:]
+        if not args:
+            sys.exit(2)
+        if args[0] == "-":
             raw_in = sys.stdin.read(524288)
             specs = [tok for tok in raw_in.split() if tok]
         else:
-            specs = sys.argv[3:]
-        signal_command(action, specs)
+            specs = args
+        signal_command(action, specs, session_id=session_id)
+    elif cmd == "thaw-owned":
+        args = sys.argv[2:]
+        session_id = None
+        wait_pid = 0
+        i = 0
+        while i < len(args):
+            if args[i] == "--session" and i + 1 < len(args):
+                session_id = args[i + 1]
+                i += 2
+            elif args[i] == "--wait-pid" and i + 1 < len(args):
+                if args[i + 1].isdigit():
+                    wait_pid = int(args[i + 1])
+                i += 2
+            else:
+                i += 1
+        thaw_owned_command(session_id=session_id, wait_pid=wait_pid)
     else:
         sys.exit(2)
 

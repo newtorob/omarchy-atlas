@@ -46,7 +46,7 @@ Item {
   property string batteryStatus: ""
   property int frozenGroupCount: 0
 
-  // Previous tick snapshot for stateless delta calculation (no temp files)
+  // Previous tick snapshot for in-memory delta calculation
   property double _prevTsMs: 0
   property double _prevCpuTotal: 0
   property double _prevCpuIdle: 0
@@ -54,9 +54,13 @@ Item {
 
   // Pooled AtlasTile instances keyed by groupKey for butter-smooth reflow
   property var _tilePool: ({})
-  // Tracked "pid:starttime" specs frozen by Atlas (removed only after helper confirms cont/gone)
+  // Tracked "pid:starttime" specs frozen by Atlas (synced with ~/.local/state/omarchy-atlas/owned-frozen.json)
   property var _atlasFrozenSpecs: ({})
   property var _signalQueue: []
+  property bool _destroying: false
+  property bool _hasPersistedFreezeActivity: false
+  property int _signalEpoch: 0
+  readonly property string sessionId: String(Date.now()) + "-" + Math.floor(Math.random() * 1000000000)
 
   property var _activeScreen: Quickshell.screens.length > 0 ? Quickshell.screens[0] : null
   readonly property string stateDir: Quickshell.env("HOME") + "/.local/state/omarchy-atlas"
@@ -65,7 +69,7 @@ Item {
     var u = String(Qt.resolvedUrl("probe.py"))
     return u.indexOf("file://") === 0 ? u.substring(7) : u
   }
-  readonly property int maxProbeBytes: 262144
+  readonly property int maxProbeBytes: 524288
 
   // ---- Reactive user settings from shell.barConfig ----
   readonly property var widgetSettings: {
@@ -191,24 +195,73 @@ Item {
   }
 
   Component.onCompleted: {
-    Quickshell.execDetached(["mkdir", "-p", "-m", "700", root.stateDir])
-    initStateTimer.start()
+    // Hydrate any persisted Atlas-owned freezes (e.g. after an incomplete thaw
+    // or shell crash) and initialize the owner-only 0700 state directory.
+    root.syncOwnedFromHelper()
   }
 
-  Timer {
-    id: initStateTimer
-    interval: 150
-    onTriggered: root.syncStateFile()
+  function syncOwnedFromHelper() {
+    if (root._destroying || ownedSyncProc.running) return
+    ownedSyncProc.startedEpoch = root._signalEpoch
+    ownedSyncProc.command = ["python3", root.probeScriptPath, "owned"]
+    ownedSyncProc.running = true
+  }
+
+  Process {
+    id: ownedSyncProc
+    property int startedEpoch: 0
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (root._destroying) return
+        var raw = String(text || "").trim()
+        if (raw.length > 0 && raw.length < root.maxProbeBytes) {
+          try {
+            var res = JSON.parse(raw)
+            if (res && res.ok === true && Array.isArray(res.owned)) {
+              if (!signalProc.running && signalProc.activeJob === null && root._signalQueue.length === 0 && ownedSyncProc.startedEpoch === root._signalEpoch) {
+                var synced = ({})
+                for (var i = 0; i < res.owned.length; i++) {
+                  synced[String(res.owned[i])] = true
+                }
+                root._atlasFrozenSpecs = synced
+                root._hasPersistedFreezeActivity = (res.owned.length > 0)
+              }
+            }
+          } catch (e) {}
+        }
+        root.recomputeFrozenBadge()
+      }
+    }
+    onExited: function (code) {
+      if (!root._destroying && code !== 0) root.recomputeFrozenBadge()
+    }
   }
 
   Component.onDestruction: {
-    // Best-effort detached thaw on unload so Atlas never leaves apps stuck frozen.
-    var specs = root.collectAllFrozenSpecs()
-    if (specs.length > 0) {
-      var chunkSize = 200
-      for (var i = 0; i < specs.length; i += chunkSize) {
-        Quickshell.execDetached(["python3", root.probeScriptPath, "signal", "cont"].concat(specs.slice(i, i + chunkSize)))
+    root._destroying = true
+    root._signalQueue = []
+
+    // Coordinate shutdown with any active stop job and resume ONLY freezes
+    // Atlas owns (never third-party stopped processes). Passing --session
+    // fences off late-starting stop jobs from this instance, and --wait-pid
+    // lets the detached helper abort and await an in-flight stop via pidfd.
+    var activeStopPid = 0
+    var hasInFlightStop = false
+    if (signalProc.activeJob !== null && signalProc.activeJob.action === "stop") {
+      hasInFlightStop = true
+      var pid = Number(signalProc.processId)
+      if (isFinite(pid) && pid > 1) activeStopPid = Math.floor(pid)
+    }
+
+    var ownedCount = Object.keys(root._atlasFrozenSpecs).length
+    if (ownedCount > 0 || hasInFlightStop || root._hasPersistedFreezeActivity) {
+      var cmd = ["python3", root.probeScriptPath, "thaw-owned", "--session", root.sessionId]
+      if (activeStopPid > 0) {
+        cmd.push("--wait-pid")
+        cmd.push(String(activeStopPid))
       }
+      Quickshell.execDetached(cmd)
     }
     root.destroyAllTiles()
   }
@@ -228,7 +281,7 @@ Item {
   }
 
   // -------------------------------------------------------------------------
-  // Telemetry Sampling (stateless probe.py + JS tick deltas)
+  // Telemetry Sampling (read-only probe.py sample + JS tick deltas)
   // -------------------------------------------------------------------------
 
   Timer {
@@ -240,21 +293,24 @@ Item {
   }
 
   function triggerSample() {
-    if (sampleProc.running) return
+    if (root._destroying || sampleProc.running) return
+    sampleProc.startedEpoch = root._signalEpoch
     sampleProc.command = ["python3", root.probeScriptPath, "sample"]
     sampleProc.running = true
   }
 
   Process {
     id: sampleProc
+    property int startedEpoch: 0
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        if (root._destroying) return
         var raw = String(text || "")
         if (raw.length === 0 || raw.length >= root.maxProbeBytes) return
         try {
           var snap = JSON.parse(raw)
-          if (snap && typeof snap === "object") root.applySnapshot(snap)
+          if (snap && typeof snap === "object") root.applySnapshot(snap, sampleProc.startedEpoch)
         } catch (e) {}
       }
     }
@@ -270,7 +326,7 @@ Item {
     return h
   }
 
-  function applySnapshot(snap) {
+  function applySnapshot(snap, snapEpoch) {
     var tsMs = Number(snap.tsMs || Date.now())
     var dtSec = (root._prevTsMs > 0 && tsMs > root._prevTsMs) ? ((tsMs - root._prevTsMs) / 1000.0) : 0
     var cpuCount = Math.max(1, Number(snap.cpuCount || 1))
@@ -302,7 +358,7 @@ Item {
     var enriched = []
     var sumGpuMb = 0
     var sumIoMbs = 0
-    var frozenCnt = 0
+    var ownedFrozenCnt = 0
 
     for (var i = 0; i < rawGroups.length; i++) {
       var g = rawGroups[i]
@@ -327,7 +383,9 @@ Item {
 
       if (g.frozen) {
         cpuPct = 0.0
-        frozenCnt++
+      }
+      if (g.ownedFrozen === true) {
+        ownedFrozenCnt++
       }
 
       var ramMb = Math.max(0, Number(g.ramMb || 0))
@@ -350,6 +408,7 @@ Item {
         windowAddress: String(g.windowAddress || ""),
         protectedFlag: g.protected === true,
         frozen: g.frozen === true,
+        ownedFrozen: g.ownedFrozen === true,
         stoppedCount: Number(g.stoppedCount || 0),
         ramMb: ramMb,
         cpuPct: cpuPct,
@@ -361,9 +420,19 @@ Item {
         ports: Array.isArray(g.ports) ? g.ports : [],
         targets: Array.isArray(g.targets) ? g.targets : [],
         frozenTargets: Array.isArray(g.frozenTargets) ? g.frozenTargets : [],
+        ownedFrozenTargets: Array.isArray(g.ownedFrozenTargets) ? g.ownedFrozenTargets : [],
         topProcs: Array.isArray(g.topProcs) ? g.topProcs : [],
         paletteSlot: root.hashKey(g.key) % 8
       })
+    }
+
+    if (!signalProc.running && signalProc.activeJob === null && root._signalQueue.length === 0 && snapEpoch === root._signalEpoch && Array.isArray(snap.ownedFrozen)) {
+      var syncedOwned = ({})
+      for (var oi = 0; oi < snap.ownedFrozen.length; oi++) {
+        syncedOwned[String(snap.ownedFrozen[oi])] = true
+      }
+      root._atlasFrozenSpecs = syncedOwned
+      root._hasPersistedFreezeActivity = (snap.ownedFrozen.length > 0)
     }
 
     root._prevTsMs = tsMs
@@ -371,7 +440,7 @@ Item {
     root.totalGpuMb = sumGpuMb
     root.totalIoMbs = sumIoMbs
     var trackedPending = Object.keys(root._atlasFrozenSpecs).length
-    root.frozenGroupCount = Math.max(frozenCnt, trackedPending > 0 ? 1 : 0)
+    root.frozenGroupCount = Math.max(ownedFrozenCnt, trackedPending > 0 ? 1 : 0)
     root.groups = enriched
 
     // Keep selection stable if still present; otherwise pick largest in active metric
@@ -581,30 +650,15 @@ Item {
     root.close()
   }
 
-  function collectAllFrozenSpecs() {
-    var specs = []
-    var seen = ({})
-    for (var k in root._atlasFrozenSpecs) {
-      seen[k] = true
-      specs.push(k)
+  function _hasQueuedStop() {
+    for (var i = 0; i < root._signalQueue.length; i++) {
+      if (root._signalQueue[i] && root._signalQueue[i].action === "stop") return true
     }
-    for (var i = 0; i < root.groups.length; i++) {
-      var g = root.groups[i]
-      if (g.protectedFlag) continue
-      var src = (g.frozenTargets && g.frozenTargets.length > 0)
-        ? g.frozenTargets
-        : (g.frozen ? g.targets : [])
-      for (var j = 0; j < src.length; j++) {
-        if (!seen[src[j]]) {
-          seen[src[j]] = true
-          specs.push(src[j])
-        }
-      }
-    }
-    return specs
+    return false
   }
 
   function sendVerifiedSignal(action, targets, label) {
+    if (root._destroying) return
     if (!Array.isArray(targets) || targets.length === 0) return
     var dedup = []
     var seen = ({})
@@ -617,6 +671,9 @@ Item {
     }
     if (dedup.length === 0) return
 
+    root._signalEpoch++
+    if (action === "stop") root._hasPersistedFreezeActivity = true
+
     var nextQ = root._signalQueue.slice()
     nextQ.push({ action: action, targets: dedup, label: String(label || "") })
     root._signalQueue = nextQ
@@ -624,6 +681,7 @@ Item {
   }
 
   function _drainSignalQueue() {
+    if (root._destroying) return
     if (signalProc.running || signalProc.activeJob !== null) return
     if (root._signalQueue.length === 0) return
     var job = root._signalQueue[0]
@@ -634,26 +692,40 @@ Item {
     signalProc.stdoutDone = false
     signalProc.exitCodeVal = -1
     signalProc.collectedText = ""
-    signalProc.pendingStdin = job.targets.join("\n") + "\n"
-    signalProc.command = ["python3", root.probeScriptPath, "signal", job.action, "-"]
-    signalProc.stdinEnabled = true
+    if (job.action === "thaw-owned") {
+      signalProc.pendingStdin = ""
+      signalProc.command = ["python3", root.probeScriptPath, "thaw-owned"]
+      signalProc.stdinEnabled = false
+    } else if (job.action === "stop") {
+      root._hasPersistedFreezeActivity = true
+      signalProc.pendingStdin = job.targets.join("\n") + "\n"
+      signalProc.command = ["python3", root.probeScriptPath, "signal", "stop", "--session", root.sessionId, "-"]
+      signalProc.stdinEnabled = true
+    } else {
+      signalProc.pendingStdin = job.targets.join("\n") + "\n"
+      signalProc.command = ["python3", root.probeScriptPath, "signal", job.action, "-"]
+      signalProc.stdinEnabled = true
+    }
     signalProc.running = true
   }
 
   function _reconcileSignalOutcome(job, res) {
+    if (root._destroying) return
     var action = job ? job.action : ""
     var label = job ? job.label : ""
     var sent = job ? job.targets : []
 
     if (!res || res.ok !== true) {
-      // Never drop recovery records when helper fails or returns invalid output.
-      if (action === "cont") {
-        root.showToast("Thaw failed — " + sent.length + " target(s) kept for retry")
+      // Never drop recovery records when helper fails or returns invalid output;
+      // re-sync from owned-frozen.json so any partial stop stays tracked.
+      if (action === "cont" || action === "thaw-owned") {
+        root.showToast("Thaw failed — Atlas-frozen targets kept for retry")
       } else if (action === "stop") {
         root.showToast("Freeze failed for " + label)
       } else {
         root.showToast("Signal failed for " + label)
       }
+      root.syncOwnedFromHelper()
       root.recomputeFrozenBadge()
       quickRefreshTimer.restart()
       return
@@ -662,46 +734,50 @@ Item {
     var confirmed = Array.isArray(res.confirmed) ? res.confirmed : []
     var gone = Array.isArray(res.gone) ? res.gone : []
     var failed = Array.isArray(res.failed) ? res.failed : []
+    var skipped = Array.isArray(res.skipped) ? res.skipped : []
 
-    var confirmedMap = ({})
     var resolvedMap = ({})
-    for (var i = 0; i < confirmed.length; i++) {
-      confirmedMap[confirmed[i]] = true
-      resolvedMap[confirmed[i]] = true
-    }
-    for (var g = 0; g < gone.length; g++) {
-      resolvedMap[gone[g]] = true
-    }
+    for (var i = 0; i < confirmed.length; i++) resolvedMap[confirmed[i]] = true
+    for (var g = 0; g < gone.length; g++) resolvedMap[gone[g]] = true
 
     var nextFrozen = ({})
-    for (var existing in root._atlasFrozenSpecs) {
-      nextFrozen[existing] = true
+    if (Array.isArray(res.owned)) {
+      for (var oi = 0; oi < res.owned.length; oi++) {
+        nextFrozen[String(res.owned[oi])] = true
+      }
+    } else {
+      for (var existing in root._atlasFrozenSpecs) {
+        nextFrozen[existing] = true
+      }
+      if (action === "stop") {
+        for (var c = 0; c < confirmed.length; c++) nextFrozen[confirmed[c]] = true
+      } else if (action === "cont" || action === "term" || action === "thaw-owned") {
+        for (var r in resolvedMap) delete nextFrozen[r]
+      }
     }
 
     if (action === "stop") {
-      // Record ONLY confirmed frozen targets so recovery state reflects reality.
-      for (var c = 0; c < confirmed.length; c++) {
-        nextFrozen[confirmed[c]] = true
-      }
       if (confirmed.length > 0 && failed.length === 0) {
         root.showToast("❄ Froze " + label + " (" + confirmed.length + (confirmed.length === 1 ? " PID" : " PIDs") + " · 0% CPU)")
       } else if (confirmed.length > 0) {
         root.showToast("❄ Froze " + confirmed.length + " PIDs (" + failed.length + " skipped)")
+      } else if (skipped.length > 0) {
+        root.showToast(label + " is already stopped externally")
       } else {
         root.showToast("Could not freeze " + label)
       }
+    } else if (action === "thaw-owned") {
+      if (failed.length === 0 && confirmed.length > 0) {
+        root.showToast("▶ Thawed " + label + " (" + confirmed.length + (confirmed.length === 1 ? " PID" : " PIDs") + ")")
+      } else if (failed.length > 0) {
+        root.showToast("▶ Thawed " + confirmed.length + " · " + failed.length + " still frozen (retry)")
+      } else {
+        root.showToast("No Atlas-frozen apps")
+      }
     } else if (action === "cont") {
-      // Remove ONLY targets explicitly confirmed thawed or already exited; retain
-      // any failed or unconfirmed targets so recovery is never lost.
       var unconfirmed = 0
       for (var s = 0; s < sent.length; s++) {
-        var spec = sent[s]
-        if (resolvedMap[spec]) {
-          delete nextFrozen[spec]
-        } else {
-          nextFrozen[spec] = true
-          unconfirmed++
-        }
+        if (!resolvedMap[sent[s]]) unconfirmed++
       }
       if (unconfirmed === 0) {
         root.showToast("▶ Thawed " + label + " (" + confirmed.length + (confirmed.length === 1 ? " PID" : " PIDs") + ")")
@@ -709,9 +785,6 @@ Item {
         root.showToast("▶ Thawed " + confirmed.length + " · " + unconfirmed + " still frozen (retry)")
       }
     } else if (action === "term") {
-      for (var t = 0; t < sent.length; t++) {
-        if (resolvedMap[sent[t]]) delete nextFrozen[sent[t]]
-      }
       if (confirmed.length > 0 && failed.length === 0) {
         root.showToast("Sent SIGTERM to " + label + " (" + confirmed.length + " PIDs)")
       } else if (confirmed.length > 0) {
@@ -722,17 +795,18 @@ Item {
     }
 
     root._atlasFrozenSpecs = nextFrozen
+    root._hasPersistedFreezeActivity = (Object.keys(nextFrozen).length > 0 || root._hasQueuedStop())
     root.recomputeFrozenBadge()
     quickRefreshTimer.restart()
   }
 
   function recomputeFrozenBadge() {
-    var kernelFrozen = 0
+    var ownedGroups = 0
     for (var i = 0; i < root.groups.length; i++) {
-      if (root.groups[i].frozen) kernelFrozen++
+      if (root.groups[i].ownedFrozen) ownedGroups++
     }
     var trackedCount = Object.keys(root._atlasFrozenSpecs).length
-    root.frozenGroupCount = Math.max(kernelFrozen, trackedCount > 0 ? 1 : 0)
+    root.frozenGroupCount = Math.max(ownedGroups, trackedCount > 0 ? 1 : 0)
     root.syncStateFile()
   }
 
@@ -759,6 +833,8 @@ Item {
       procExited = false
       stdoutDone = false
 
+      if (root._destroying) return
+
       var parsed = null
       if (code === 0 && raw.length > 0 && raw.length < root.maxProbeBytes) {
         try { parsed = JSON.parse(raw) } catch (e) {}
@@ -768,8 +844,10 @@ Item {
     }
 
     onStarted: {
-      write(pendingStdin)
-      pendingStdin = ""
+      if (pendingStdin !== "") {
+        write(pendingStdin)
+        pendingStdin = ""
+      }
       stdinEnabled = false
     }
 
@@ -811,7 +889,10 @@ Item {
       return
     }
     if (g.frozen) {
-      var thawTargets = (g.frozenTargets && g.frozenTargets.length > 0) ? g.frozenTargets : g.targets
+      var thawTargets = (g.frozenTargets && g.frozenTargets.length > 0) ? g.frozenTargets.slice() : g.targets.slice()
+      for (var ti = 0; ti < g.targets.length; ti++) {
+        if (root._atlasFrozenSpecs[g.targets[ti]]) thawTargets.push(g.targets[ti])
+      }
       root.sendVerifiedSignal("cont", thawTargets, g.name)
     } else {
       root.sendVerifiedSignal("stop", g.targets, g.name)
@@ -819,13 +900,30 @@ Item {
   }
 
   function thawAllFrozen() {
-    var specs = root.collectAllFrozenSpecs()
-    if (specs.length === 0) {
-      root.showToast("No frozen apps")
+    if (root._destroying) return
+    // Drop any queued (not-yet-started) stop jobs before thawing Atlas-owned freezes.
+    var filtered = []
+    for (var i = 0; i < root._signalQueue.length; i++) {
+      if (root._signalQueue[i] && root._signalQueue[i].action !== "stop") {
+        filtered.push(root._signalQueue[i])
+      }
+    }
+    root._signalQueue = filtered
+
+    var hasActiveStop = (signalProc.activeJob !== null && signalProc.activeJob.action === "stop")
+    var hasOwned = Object.keys(root._atlasFrozenSpecs).length > 0
+    if (!hasOwned && !hasActiveStop && !root._hasPersistedFreezeActivity && !ownedSyncProc.running) {
+      root.showToast("No Atlas-frozen apps")
       return
     }
-    // Keep _atlasFrozenSpecs intact until probe.py confirms which PIDs actually resumed.
-    root.sendVerifiedSignal("cont", specs, "all frozen apps")
+    // Runs via the FIFO signal queue so any active stop completes first, then
+    // probe.py thaw-owned resumes only Atlas-owned processes and retains any
+    // failed targets in owned-frozen.json for recovery.
+    root._signalEpoch++
+    var nextQ = root._signalQueue.slice()
+    nextQ.push({ action: "thaw-owned", targets: [], label: "all Atlas-frozen apps" })
+    root._signalQueue = nextQ
+    root._drainSignalQueue()
   }
 
   function armOrKillSelected() {
