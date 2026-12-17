@@ -105,7 +105,7 @@ Configured via `Super + Space → Setup → Plugins` or inline in
 
 - **Requirements:** Omarchy 4 (`omarchy-shell` / Quickshell), Hyprland, Python 3 (stdlib only, zero third-party packages), and `ss` (`iproute2`, included in Omarchy).
 - **Zero idle overhead:** Sampling runs only while the overlay is open; closing Atlas stops the timer immediately.
-- **Verified signaling guardrails:** `probe.py` never writes temporary files, never elevates privileges, and verifies UID ownership, a protected process allowlist (`Hyprland`, `omarchy-shell`, `quickshell`, `systemd-*`, `dbus-*`, `pipewire`, `wireplumber`, `tailscaled`, `sshd`, `uwsm`, etc.), and `/proc/<pid>/stat` `starttime` before sending any signal. Any processes paused by Atlas are automatically thawed if the plugin unloads.
+- **Verified signaling guardrails:** `probe.py` never writes temporary files, never elevates privileges, and binds verification and signaling to a single Linux kernel process handle (`os.pidfd_open` + `signal.pidfd_send_signal`), re-checking UID ownership, a protected process allowlist (`Hyprland`, `omarchy-shell`, `quickshell`, `systemd-*`, `dbus-*`, `pipewire`, `wireplumber`, `tailscaled`, `sshd`, `uwsm`, etc.), and `/proc/<pid>/stat` `starttime` on that handle before delivering any signal. Thaw recovery keeps unconfirmed or failed targets until the helper confirms resumption, and any processes paused by Atlas are thawed on unload.
 - **100% local:** Zero network requests, zero telemetry. Only a compact summary (`frozenCount`, RAM, CPU) is written atomically via Quickshell `FileView` to `~/.local/state/omarchy-atlas/state.json` (`0700`) so the bar widget stays in sync.
 
 ## Uninstall

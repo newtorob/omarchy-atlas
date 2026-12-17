@@ -54,8 +54,9 @@ Item {
 
   // Pooled AtlasTile instances keyed by groupKey for butter-smooth reflow
   property var _tilePool: ({})
-  // Tracked "pid:starttime" specs explicitly frozen by Atlas (for Thaw All / unload)
+  // Tracked "pid:starttime" specs frozen by Atlas (removed only after helper confirms cont/gone)
   property var _atlasFrozenSpecs: ({})
+  property var _signalQueue: []
 
   property var _activeScreen: Quickshell.screens.length > 0 ? Quickshell.screens[0] : null
   readonly property string stateDir: Quickshell.env("HOME") + "/.local/state/omarchy-atlas"
@@ -201,8 +202,14 @@ Item {
   }
 
   Component.onDestruction: {
-    // Always thaw any PIDs Atlas paused so unloading never leaves apps stuck frozen.
-    root.thawAllFrozen()
+    // Best-effort detached thaw on unload so Atlas never leaves apps stuck frozen.
+    var specs = root.collectAllFrozenSpecs()
+    if (specs.length > 0) {
+      var chunkSize = 200
+      for (var i = 0; i < specs.length; i += chunkSize) {
+        Quickshell.execDetached(["python3", root.probeScriptPath, "signal", "cont"].concat(specs.slice(i, i + chunkSize)))
+      }
+    }
     root.destroyAllTiles()
   }
 
@@ -343,6 +350,7 @@ Item {
         windowAddress: String(g.windowAddress || ""),
         protectedFlag: g.protected === true,
         frozen: g.frozen === true,
+        stoppedCount: Number(g.stoppedCount || 0),
         ramMb: ramMb,
         cpuPct: cpuPct,
         gpuMb: gpuMb,
@@ -352,6 +360,7 @@ Item {
         pidCount: Number(g.pidCount || 1),
         ports: Array.isArray(g.ports) ? g.ports : [],
         targets: Array.isArray(g.targets) ? g.targets : [],
+        frozenTargets: Array.isArray(g.frozenTargets) ? g.frozenTargets : [],
         topProcs: Array.isArray(g.topProcs) ? g.topProcs : [],
         paletteSlot: root.hashKey(g.key) % 8
       })
@@ -361,7 +370,8 @@ Item {
     root._prevGroupMap = nextPrevMap
     root.totalGpuMb = sumGpuMb
     root.totalIoMbs = sumIoMbs
-    root.frozenGroupCount = frozenCnt
+    var trackedPending = Object.keys(root._atlasFrozenSpecs).length
+    root.frozenGroupCount = Math.max(frozenCnt, trackedPending > 0 ? 1 : 0)
     root.groups = enriched
 
     // Keep selection stable if still present; otherwise pick largest in active metric
@@ -571,28 +581,220 @@ Item {
     root.close()
   }
 
-  function sendVerifiedSignal(action, targets, msg) {
+  function collectAllFrozenSpecs() {
+    var specs = []
+    var seen = ({})
+    for (var k in root._atlasFrozenSpecs) {
+      seen[k] = true
+      specs.push(k)
+    }
+    for (var i = 0; i < root.groups.length; i++) {
+      var g = root.groups[i]
+      if (g.protectedFlag) continue
+      var src = (g.frozenTargets && g.frozenTargets.length > 0)
+        ? g.frozenTargets
+        : (g.frozen ? g.targets : [])
+      for (var j = 0; j < src.length; j++) {
+        if (!seen[src[j]]) {
+          seen[src[j]] = true
+          specs.push(src[j])
+        }
+      }
+    }
+    return specs
+  }
+
+  function sendVerifiedSignal(action, targets, label) {
     if (!Array.isArray(targets) || targets.length === 0) return
-    var args = ["python3", root.probeScriptPath, "signal", action].concat(targets)
-    signalProc.pendingMsg = msg
-    if (signalProc.running) signalProc.running = false
-    signalProc.command = args
+    var dedup = []
+    var seen = ({})
+    for (var i = 0; i < targets.length; i++) {
+      var s = String(targets[i] || "").trim()
+      if (s !== "" && !seen[s]) {
+        seen[s] = true
+        dedup.push(s)
+      }
+    }
+    if (dedup.length === 0) return
+
+    var nextQ = root._signalQueue.slice()
+    nextQ.push({ action: action, targets: dedup, label: String(label || "") })
+    root._signalQueue = nextQ
+    root._drainSignalQueue()
+  }
+
+  function _drainSignalQueue() {
+    if (signalProc.running || signalProc.activeJob !== null) return
+    if (root._signalQueue.length === 0) return
+    var job = root._signalQueue[0]
+    root._signalQueue = root._signalQueue.slice(1)
+
+    signalProc.activeJob = job
+    signalProc.procExited = false
+    signalProc.stdoutDone = false
+    signalProc.exitCodeVal = -1
+    signalProc.collectedText = ""
+    signalProc.pendingStdin = job.targets.join("\n") + "\n"
+    signalProc.command = ["python3", root.probeScriptPath, "signal", job.action, "-"]
+    signalProc.stdinEnabled = true
     signalProc.running = true
+  }
+
+  function _reconcileSignalOutcome(job, res) {
+    var action = job ? job.action : ""
+    var label = job ? job.label : ""
+    var sent = job ? job.targets : []
+
+    if (!res || res.ok !== true) {
+      // Never drop recovery records when helper fails or returns invalid output.
+      if (action === "cont") {
+        root.showToast("Thaw failed — " + sent.length + " target(s) kept for retry")
+      } else if (action === "stop") {
+        root.showToast("Freeze failed for " + label)
+      } else {
+        root.showToast("Signal failed for " + label)
+      }
+      root.recomputeFrozenBadge()
+      quickRefreshTimer.restart()
+      return
+    }
+
+    var confirmed = Array.isArray(res.confirmed) ? res.confirmed : []
+    var gone = Array.isArray(res.gone) ? res.gone : []
+    var failed = Array.isArray(res.failed) ? res.failed : []
+
+    var confirmedMap = ({})
+    var resolvedMap = ({})
+    for (var i = 0; i < confirmed.length; i++) {
+      confirmedMap[confirmed[i]] = true
+      resolvedMap[confirmed[i]] = true
+    }
+    for (var g = 0; g < gone.length; g++) {
+      resolvedMap[gone[g]] = true
+    }
+
+    var nextFrozen = ({})
+    for (var existing in root._atlasFrozenSpecs) {
+      nextFrozen[existing] = true
+    }
+
+    if (action === "stop") {
+      // Record ONLY confirmed frozen targets so recovery state reflects reality.
+      for (var c = 0; c < confirmed.length; c++) {
+        nextFrozen[confirmed[c]] = true
+      }
+      if (confirmed.length > 0 && failed.length === 0) {
+        root.showToast("❄ Froze " + label + " (" + confirmed.length + (confirmed.length === 1 ? " PID" : " PIDs") + " · 0% CPU)")
+      } else if (confirmed.length > 0) {
+        root.showToast("❄ Froze " + confirmed.length + " PIDs (" + failed.length + " skipped)")
+      } else {
+        root.showToast("Could not freeze " + label)
+      }
+    } else if (action === "cont") {
+      // Remove ONLY targets explicitly confirmed thawed or already exited; retain
+      // any failed or unconfirmed targets so recovery is never lost.
+      var unconfirmed = 0
+      for (var s = 0; s < sent.length; s++) {
+        var spec = sent[s]
+        if (resolvedMap[spec]) {
+          delete nextFrozen[spec]
+        } else {
+          nextFrozen[spec] = true
+          unconfirmed++
+        }
+      }
+      if (unconfirmed === 0) {
+        root.showToast("▶ Thawed " + label + " (" + confirmed.length + (confirmed.length === 1 ? " PID" : " PIDs") + ")")
+      } else {
+        root.showToast("▶ Thawed " + confirmed.length + " · " + unconfirmed + " still frozen (retry)")
+      }
+    } else if (action === "term") {
+      for (var t = 0; t < sent.length; t++) {
+        if (resolvedMap[sent[t]]) delete nextFrozen[sent[t]]
+      }
+      if (confirmed.length > 0 && failed.length === 0) {
+        root.showToast("Sent SIGTERM to " + label + " (" + confirmed.length + " PIDs)")
+      } else if (confirmed.length > 0) {
+        root.showToast("Sent SIGTERM to " + confirmed.length + " PIDs (" + failed.length + " failed)")
+      } else {
+        root.showToast("Could not terminate " + label)
+      }
+    }
+
+    root._atlasFrozenSpecs = nextFrozen
+    root.recomputeFrozenBadge()
+    quickRefreshTimer.restart()
+  }
+
+  function recomputeFrozenBadge() {
+    var kernelFrozen = 0
+    for (var i = 0; i < root.groups.length; i++) {
+      if (root.groups[i].frozen) kernelFrozen++
+    }
+    var trackedCount = Object.keys(root._atlasFrozenSpecs).length
+    root.frozenGroupCount = Math.max(kernelFrozen, trackedCount > 0 ? 1 : 0)
+    root.syncStateFile()
   }
 
   Process {
     id: signalProc
-    property string pendingMsg: ""
+    property var activeJob: null
+    property string pendingStdin: ""
+    property bool procExited: false
+    property bool stdoutDone: false
+    property int exitCodeVal: -1
+    property string collectedText: ""
+    stdinEnabled: true
+
+    function finalizeIfReady(force) {
+      if (activeJob === null) return
+      if (!force && (!procExited || !stdoutDone)) return
+      signalFinalizeFallback.stop()
+      var job = activeJob
+      var code = exitCodeVal
+      var raw = collectedText.trim()
+      activeJob = null
+      pendingStdin = ""
+      collectedText = ""
+      procExited = false
+      stdoutDone = false
+
+      var parsed = null
+      if (code === 0 && raw.length > 0 && raw.length < root.maxProbeBytes) {
+        try { parsed = JSON.parse(raw) } catch (e) {}
+      }
+      root._reconcileSignalOutcome(job, parsed)
+      root._drainSignalQueue()
+    }
+
+    onStarted: {
+      write(pendingStdin)
+      pendingStdin = ""
+      stdinEnabled = false
+    }
+
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        if (signalProc.pendingMsg !== "") root.showToast(signalProc.pendingMsg)
-        signalProc.pendingMsg = ""
-        if (root.opened) {
-          quickRefreshTimer.restart()
-        }
+        signalProc.collectedText = String(text || "")
+        signalProc.stdoutDone = true
+        signalProc.finalizeIfReady(false)
       }
     }
+
+    onExited: function (code) {
+      signalProc.exitCodeVal = code
+      signalProc.procExited = true
+      signalProc.finalizeIfReady(false)
+      if (signalProc.activeJob !== null) signalFinalizeFallback.restart()
+    }
+  }
+
+  Timer {
+    id: signalFinalizeFallback
+    interval: 150
+    repeat: false
+    onTriggered: signalProc.finalizeIfReady(true)
   }
 
   Timer {
@@ -609,39 +811,21 @@ Item {
       return
     }
     if (g.frozen) {
-      for (var i = 0; i < g.targets.length; i++) delete root._atlasFrozenSpecs[g.targets[i]]
-      root.sendVerifiedSignal("cont", g.targets, "▶ Thawed " + g.name + " (" + g.targets.length + " PIDs)")
+      var thawTargets = (g.frozenTargets && g.frozenTargets.length > 0) ? g.frozenTargets : g.targets
+      root.sendVerifiedSignal("cont", thawTargets, g.name)
     } else {
-      for (var j = 0; j < g.targets.length; j++) root._atlasFrozenSpecs[g.targets[j]] = true
-      root.sendVerifiedSignal("stop", g.targets, "❄ Froze " + g.name + " (SIGSTOP · 0% CPU)")
+      root.sendVerifiedSignal("stop", g.targets, g.name)
     }
   }
 
   function thawAllFrozen() {
-    var specs = []
-    var seen = ({})
-    for (var k in root._atlasFrozenSpecs) {
-      seen[k] = true
-      specs.push(k)
-    }
-    for (var i = 0; i < root.groups.length; i++) {
-      var g = root.groups[i]
-      if (!g.frozen || g.protectedFlag) continue
-      for (var j = 0; j < g.targets.length; j++) {
-        if (!seen[g.targets[j]]) {
-          seen[g.targets[j]] = true
-          specs.push(g.targets[j])
-        }
-      }
-    }
-    root._atlasFrozenSpecs = ({})
+    var specs = root.collectAllFrozenSpecs()
     if (specs.length === 0) {
       root.showToast("No frozen apps")
       return
     }
-    root.sendVerifiedSignal("cont", specs, "▶ Thawed all frozen processes")
-    root.frozenGroupCount = 0
-    root.syncStateFile()
+    // Keep _atlasFrozenSpecs intact until probe.py confirms which PIDs actually resumed.
+    root.sendVerifiedSignal("cont", specs, "all frozen apps")
   }
 
   function armOrKillSelected() {
@@ -659,12 +843,9 @@ Item {
     }
     root.confirmKillKey = ""
     killConfirmTimer.stop()
-    // Ensure frozen processes receive SIGCONT right after SIGTERM so they exit cleanly
-    for (var i = 0; i < g.targets.length; i++) delete root._atlasFrozenSpecs[g.targets[i]]
-    root.sendVerifiedSignal("term", g.targets, "Sent SIGTERM to " + g.name)
-    if (g.frozen) {
-      Quickshell.execDetached(["python3", root.probeScriptPath, "signal", "cont"].concat(g.targets))
-    }
+    // probe.py delivers SIGTERM + SIGCONT on the exact same pidfd handle when a
+    // target is stopped, and recovery records clear only after confirmation.
+    root.sendVerifiedSignal("term", g.targets, g.name)
   }
 
   function cycleSelection(delta) {

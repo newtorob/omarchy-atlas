@@ -446,8 +446,9 @@ def sample_command():
                 "pidCount": 0,
                 "stoppedCount": 0,
                 "ports": set(),
-                "targets": [],       # list of "pid:starttime" safe to signal
-                "topProcs": [],      # (ramKb, pid, comm, state)
+                "targets": [],        # list of "pid:starttime" safe to signal
+                "frozenTargets": [],  # subset currently in kernel state 'T'
+                "topProcs": [],       # (ramKb, pid, comm, state)
             }
             groups[gkey] = grp
 
@@ -462,15 +463,17 @@ def sample_command():
         if is_protected:
             grp["protected"] = True
         else:
-            grp["targets"].append(f"{pid}:{st['starttime']}")
+            spec = f"{pid}:{st['starttime']}"
+            grp["targets"].append(spec)
+            if st["state"] == "T":
+                grp["frozenTargets"].append(spec)
         if pid in ports_by_pid:
             grp["ports"].update(ports_by_pid[pid])
         grp["topProcs"].append((pss_kb, pid, comm[:24], st["state"]))
 
-    # Serialize top groups (keep every windowed app, every frozen group, plus top background hogs)
+    # Serialize top groups (keep every windowed app, every frozen/partial-frozen group, plus top background hogs)
     items = []
     for grp in groups.values():
-        # Filter tiny idle background threads under 4 MB RAM & 0 GPU & no window
         if grp["wsId"] == 0 and grp["stoppedCount"] == 0 and grp["ramKb"] < 4096 and grp["gpuKb"] < 1024 and len(grp["ports"]) == 0:
             continue
         grp["topProcs"].sort(reverse=True)
@@ -478,8 +481,8 @@ def sample_command():
             {"pid": p, "comm": c, "ramMb": round(rk / 1024.0, 1), "stopped": st == "T"}
             for rk, p, c, st in grp["topProcs"][:4]
         ]
-        # A group counts as frozen when it has signalable user targets and all of them (or >=1 with stoppedCount == len(targets)) are stopped
-        frozen = (grp["stoppedCount"] > 0 and grp["stoppedCount"] >= max(1, len(grp["targets"])))
+        # Treat any group with stopped user processes as frozen so recovery stays visible even if partial.
+        frozen = (len(grp["frozenTargets"]) > 0)
         items.append({
             "key": grp["key"],
             "name": grp["name"],
@@ -489,6 +492,7 @@ def sample_command():
             "windowAddress": grp["windowAddress"],
             "protected": grp["protected"],
             "frozen": frozen,
+            "stoppedCount": grp["stoppedCount"],
             "ramMb": round(grp["ramKb"] / 1024.0, 1),
             "ticks": grp["ticks"],
             "gpuMb": round(grp["gpuKb"] / 1024.0, 1),
@@ -496,7 +500,8 @@ def sample_command():
             "ioBytes": grp["ioBytes"],
             "pidCount": grp["pidCount"],
             "ports": sorted(grp["ports"])[:8],
-            "targets": grp["targets"][:64],
+            "targets": grp["targets"],
+            "frozenTargets": grp["frozenTargets"],
             "topProcs": top4,
         })
 
@@ -518,6 +523,81 @@ def sample_command():
     sys.stdout.write(json.dumps(payload, separators=(",", ":")))
 
 
+def read_pidfd_pid(pidfd):
+    """Return the live numeric PID bound to pidfd, or -1 if exited/invalid."""
+    txt = read_text(f"/proc/self/fdinfo/{pidfd}", 1024)
+    for line in txt.splitlines():
+        if line.startswith("Pid:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    return int(parts[1])
+                except ValueError:
+                    return -1
+    return -1
+
+
+def signal_via_pidfd(spec, action, sig, my_uid, my_pid, my_ppid):
+    """Bind verification and signaling to one kernel pidfd handle (zero PID-reuse TOCTOU)."""
+    parts = spec.split(":", 1)
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        return "failed"
+    pid = int(parts[0])
+    expected_start = int(parts[1])
+    if pid <= 1 or pid in (my_pid, my_ppid):
+        return "failed"
+
+    pidfd = -1
+    try:
+        try:
+            pidfd = os.pidfd_open(pid, 0)
+        except ProcessLookupError:
+            return "gone"
+        except OSError:
+            return "failed"
+
+        # Confirm pidfd still refers to live pid before inspecting /proc/<pid>
+        if read_pidfd_pid(pidfd) != pid:
+            return "gone"
+
+        uid = read_proc_uid(pid)
+        st = parse_proc_stat(pid)
+
+        # Re-check pidfd AFTER reading /proc/<pid> to prove the inspected
+        # metadata belonged to the exact process instance pinned by pidfd.
+        if read_pidfd_pid(pidfd) != pid:
+            return "gone"
+
+        if not st:
+            return "gone"
+        if st["starttime"] != expected_start:
+            # Original process instance already exited and PID was reused.
+            return "gone"
+        if uid != my_uid or is_protected_comm(st["comm"]):
+            return "failed"
+
+        try:
+            signal.pidfd_send_signal(pidfd, sig)
+            # If terminating a stopped process, wake the exact same handle so
+            # it can actually receive SIGTERM and exit cleanly.
+            if action == "term" and st["state"] == "T":
+                try:
+                    signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
+            return "confirmed"
+        except ProcessLookupError:
+            return "gone"
+        except OSError:
+            return "failed"
+    finally:
+        if pidfd >= 0:
+            try:
+                os.close(pidfd)
+            except OSError:
+                pass
+
+
 def signal_command(action, specs):
     sig_map = {
         "stop": signal.SIGSTOP,
@@ -526,42 +606,38 @@ def signal_command(action, specs):
     }
     sig = sig_map.get(action)
     if sig is None:
-        sys.stdout.write(json.dumps({"ok": False, "error": "invalid action"}))
+        sys.stdout.write(json.dumps({"ok": False, "error": "invalid action", "confirmed": [], "gone": [], "failed": []}))
         return
 
     my_uid = os.getuid()
     my_pid = os.getpid()
     my_ppid = os.getppid()
-    signaled = 0
-    skipped = 0
 
-    for spec in specs[:128]:
-        parts = spec.split(":", 1)
-        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
-            skipped += 1
-            continue
-        pid = int(parts[0])
-        expected_start = int(parts[1])
-        if pid <= 1 or pid in (my_pid, my_ppid):
-            skipped += 1
-            continue
-        if read_proc_uid(pid) != my_uid:
-            skipped += 1
-            continue
-        st = parse_proc_stat(pid)
-        if not st or st["starttime"] != expected_start:
-            skipped += 1
-            continue
-        if is_protected_comm(st["comm"]):
-            skipped += 1
-            continue
-        try:
-            os.kill(pid, sig)
-            signaled += 1
-        except OSError:
-            skipped += 1
+    confirmed = []
+    gone = []
+    failed = []
+    seen = set()
 
-    sys.stdout.write(json.dumps({"ok": True, "signaled": signaled, "skipped": skipped}))
+    for raw_spec in specs:
+        spec = raw_spec.strip()
+        if not spec or spec in seen:
+            continue
+        seen.add(spec)
+        outcome = signal_via_pidfd(spec, action, sig, my_uid, my_pid, my_ppid)
+        if outcome == "confirmed":
+            confirmed.append(spec)
+        elif outcome == "gone":
+            gone.append(spec)
+        else:
+            failed.append(spec)
+
+    sys.stdout.write(json.dumps({
+        "ok": True,
+        "action": action,
+        "confirmed": confirmed,
+        "gone": gone,
+        "failed": failed,
+    }, separators=(",", ":")))
 
 
 def main():
@@ -571,7 +647,13 @@ def main():
     if cmd == "sample":
         sample_command()
     elif cmd == "signal" and len(sys.argv) >= 4:
-        signal_command(sys.argv[2], sys.argv[3:])
+        action = sys.argv[2]
+        if sys.argv[3] == "-":
+            raw_in = sys.stdin.read(524288)
+            specs = [tok for tok in raw_in.split() if tok]
+        else:
+            specs = sys.argv[3:]
+        signal_command(action, specs)
     else:
         sys.exit(2)
 
