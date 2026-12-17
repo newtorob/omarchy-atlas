@@ -54,9 +54,15 @@ SPEC_RE = re.compile(r'^(\d+):(\d+)$')
 SESSION_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
 
 MAX_OWNED_STATE_BYTES = 131072
+CLOSED_SESSIONS_HEADROOM_BYTES = 4096
+MAX_OWNED_WRITE_BYTES = MAX_OWNED_STATE_BYTES - CLOSED_SESSIONS_HEADROOM_BYTES
 MAX_CLOSED_SESSIONS = 32
 
 ABORT_REQUESTED = False
+
+
+class RecoveryLimitError(RuntimeError):
+    pass
 
 
 def _handle_abort_signal(_signum, _frame):
@@ -167,7 +173,9 @@ def read_owned_state_safe(strict=False):
         with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
             fd = -1
             raw = f.read(MAX_OWNED_STATE_BYTES + 1)
-        if len(raw) > MAX_OWNED_STATE_BYTES:
+        if len(raw.encode("utf-8")) > MAX_OWNED_STATE_BYTES:
+            if strict:
+                raise RuntimeError("owned-frozen.json exceeds size bound")
             return set(), []
         data = json.loads(raw)
         if not isinstance(data, dict):
@@ -195,8 +203,23 @@ def read_owned_state_safe(strict=False):
                 pass
 
 
-def write_owned_state_atomic(owned_set, closed_sessions):
+def serialize_owned_state(owned_set, closed_sessions):
+    return json.dumps(
+        {
+            "owned": sorted(owned_set),
+            "closedSessions": list(closed_sessions[-MAX_CLOSED_SESSIONS:]),
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def write_owned_state_atomic(owned_set, closed_sessions, max_bytes=MAX_OWNED_STATE_BYTES):
     """Atomically write owned-frozen.json (0600) inside the verified 0700 state dir."""
+    limit = min(int(max_bytes), MAX_OWNED_STATE_BYTES)
+    payload = serialize_owned_state(owned_set, closed_sessions)
+    if len(payload) > limit:
+        raise RecoveryLimitError("Atlas recovery state exceeds maximum size")
+
     sdir = ensure_private_state_dir()
     target = owned_state_path()
     my_uid = os.getuid()
@@ -208,14 +231,6 @@ def write_owned_state_atomic(owned_set, closed_sessions):
             raise RuntimeError("Refusing to overwrite non-regular owned-frozen.json")
     except FileNotFoundError:
         pass
-
-    payload = json.dumps(
-        {
-            "owned": sorted(owned_set),
-            "closedSessions": list(closed_sessions[-MAX_CLOSED_SESSIONS:]),
-        },
-        separators=(",", ":"),
-    ).encode("utf-8")
 
     tmp_path = None
     tmp_fd = -1
@@ -820,8 +835,12 @@ def signal_via_pidfd(spec, action, sig, my_uid, my_pid, my_ppid, owned_set=None,
                 return "aborted"
             # Persist ownership BEFORE signaling SIGSTOP so even an abrupt
             # SIGKILL mid-loop leaves every signaled process recoverable.
+            # Enforce the recovery size limit before committing or signaling.
             if before_stop_cb is not None:
-                before_stop_cb(spec)
+                try:
+                    before_stop_cb(spec)
+                except RecoveryLimitError:
+                    return "limit"
 
         try:
             signal.pidfd_send_signal(pidfd, sig)
@@ -981,12 +1000,14 @@ def signal_command(action, specs, session_id=None):
             return
 
         dirty = False
+        limit_reached = False
 
         def persist_before_stop(target_spec):
             nonlocal dirty
             if target_spec not in owned:
+                candidate = owned | {target_spec}
+                write_owned_state_atomic(candidate, closed, max_bytes=MAX_OWNED_WRITE_BYTES)
                 owned.add(target_spec)
-                write_owned_state_atomic(owned, closed)
                 dirty = False
 
         try:
@@ -1011,6 +1032,9 @@ def signal_command(action, specs, session_id=None):
                 )
                 if outcome == "aborted":
                     break
+                elif outcome == "limit":
+                    limit_reached = True
+                    failed.append(spec)
                 elif outcome == "confirmed":
                     confirmed.append(spec)
                     if action in ("cont", "term") and spec in owned:
@@ -1040,6 +1064,7 @@ def signal_command(action, specs, session_id=None):
         sys.stdout.write(json.dumps({
             "ok": True,
             "aborted": bool(action == "stop" and ABORT_REQUESTED),
+            "limitReached": limit_reached,
             "action": action,
             "confirmed": confirmed,
             "gone": gone,
@@ -1085,12 +1110,23 @@ def thaw_owned_command(session_id=None, wait_pid=0):
 
         # Fence off the unloading session immediately so any slow-starting stop
         # job from that session aborts before signaling a single process.
+        fence_pending = False
         if session_id and session_id not in closed:
             closed.append(session_id)
             closed = closed[-MAX_CLOSED_SESSIONS:]
-            write_owned_state_atomic(owned, closed)
+            try:
+                write_owned_state_atomic(owned, closed)
+            except RecoveryLimitError:
+                # Defensive fallback if an externally populated state file is
+                # already at the 128 KiB ceiling: trim older closed sessions so
+                # thawing is never blocked.
+                closed = [session_id]
+                try:
+                    write_owned_state_atomic(owned, closed)
+                except RecoveryLimitError:
+                    fence_pending = True
 
-        dirty = False
+        dirty = fence_pending
         try:
             for spec in sorted(owned):
                 outcome = signal_via_pidfd(spec, "cont", signal.SIGCONT, my_uid, my_pid, my_ppid)
@@ -1108,7 +1144,14 @@ def thaw_owned_command(session_id=None, wait_pid=0):
                     failed.append(spec)
         finally:
             if dirty:
-                write_owned_state_atomic(owned, closed)
+                try:
+                    write_owned_state_atomic(owned, closed)
+                except RecoveryLimitError:
+                    if session_id:
+                        try:
+                            write_owned_state_atomic(owned, [session_id])
+                        except RecoveryLimitError:
+                            pass
 
         sys.stdout.write(json.dumps({
             "ok": True,

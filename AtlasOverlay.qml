@@ -69,7 +69,7 @@ Item {
     var u = String(Qt.resolvedUrl("probe.py"))
     return u.indexOf("file://") === 0 ? u.substring(7) : u
   }
-  readonly property int maxProbeBytes: 524288
+  readonly property int maxProbeBytes: 1048576
 
   // ---- Reactive user settings from shell.barConfig ----
   readonly property var widgetSettings: {
@@ -757,7 +757,13 @@ Item {
     }
 
     if (action === "stop") {
-      if (confirmed.length > 0 && failed.length === 0) {
+      if (res.limitReached === true) {
+        if (confirmed.length > 0) {
+          root.showToast("❄ Froze " + confirmed.length + " PIDs (recovery state limit reached)")
+        } else {
+          root.showToast("Freeze skipped — recovery state limit reached")
+        }
+      } else if (confirmed.length > 0 && failed.length === 0) {
         root.showToast("❄ Froze " + label + " (" + confirmed.length + (confirmed.length === 1 ? " PID" : " PIDs") + " · 0% CPU)")
       } else if (confirmed.length > 0) {
         root.showToast("❄ Froze " + confirmed.length + " PIDs (" + failed.length + " skipped)")
