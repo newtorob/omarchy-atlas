@@ -10,6 +10,7 @@ cleanup only resumes processes Atlas froze and stays coordinated with any
 in-flight freeze job.
 """
 
+import collections
 import fcntl
 import glob
 import json
@@ -52,6 +53,8 @@ DRM_ENG_RE = re.compile(r'^drm-engine-[^:]+:\s*(\d+)\s*ns', re.I)
 DRM_CID_RE = re.compile(r'^drm-client-id:\s*(\S+)', re.I)
 SPEC_RE = re.compile(r'^(\d+):(\d+)$')
 SESSION_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
+STRUCT_RE = re.compile(r'["\{\}\[\]:,]')
+STR_END_RE = re.compile(r'["\\]')
 
 MAX_OWNED_STATE_BYTES = 131072
 CLOSED_SESSIONS_HEADROOM_BYTES = 4096
@@ -146,37 +149,196 @@ def parse_valid_spec(spec):
     return pid, start
 
 
-def read_owned_state_safe(strict=False):
-    """Read owned-frozen.json safely without following symlinks (bounded read)."""
+def iter_owned_state_stream(file_obj):
+    """Stream top-level 'owned' specs and 'closedSessions' in 64 KiB chunks."""
+    brace_depth = 0
+    bracket_depth = 0
+    pending_key = None
+    active_list = None
+    last_top_str = None
+
+    in_string = False
+    escape = False
+    buf = []
+    buf_len = 0
+    overflow = False
+
+    while True:
+        chunk = file_obj.read(65536)
+        if not chunk:
+            break
+        pos = 0
+        n = len(chunk)
+        while pos < n:
+            if in_string:
+                if escape:
+                    if not overflow:
+                        if buf_len < 128:
+                            buf.append(chunk[pos])
+                            buf_len += 1
+                        else:
+                            overflow = True
+                    escape = False
+                    pos += 1
+                    continue
+                m = STR_END_RE.search(chunk, pos)
+                if m is None:
+                    if not overflow:
+                        seg = chunk[pos:]
+                        if buf_len + len(seg) <= 128:
+                            buf.append(seg)
+                            buf_len += len(seg)
+                        else:
+                            overflow = True
+                    break
+                end_i = m.start()
+                if end_i > pos and not overflow:
+                    seg = chunk[pos:end_i]
+                    if buf_len + len(seg) <= 128:
+                        buf.append(seg)
+                        buf_len += len(seg)
+                    else:
+                        overflow = True
+                ch = m.group(0)
+                pos = end_i + 1
+                if ch == "\\":
+                    escape = True
+                else:
+                    in_string = False
+                    token = "" if overflow else "".join(buf)
+                    buf.clear()
+                    buf_len = 0
+                    overflow = False
+                    if brace_depth == 1 and bracket_depth == 0:
+                        last_top_str = token
+                    elif brace_depth == 1 and bracket_depth == 1 and active_list is not None:
+                        if active_list == "owned" and parse_valid_spec(token) is not None:
+                            yield ("owned", token.strip())
+                        elif active_list == "closedSessions" and SESSION_RE.match(token):
+                            yield ("closed", token)
+            else:
+                m = STRUCT_RE.search(chunk, pos)
+                if m is None:
+                    break
+                ch = m.group(0)
+                pos = m.end()
+                if ch == '"':
+                    in_string = True
+                    escape = False
+                    buf.clear()
+                    buf_len = 0
+                    overflow = False
+                elif ch == '{':
+                    brace_depth += 1
+                    if brace_depth == 1:
+                        pending_key = None
+                        last_top_str = None
+                elif ch == '}':
+                    if brace_depth > 0:
+                        brace_depth -= 1
+                    if brace_depth < 1:
+                        pending_key = None
+                        active_list = None
+                        last_top_str = None
+                elif ch == ':':
+                    if brace_depth == 1 and bracket_depth == 0:
+                        pending_key = last_top_str
+                        last_top_str = None
+                elif ch == ',':
+                    if brace_depth == 1 and bracket_depth == 0:
+                        pending_key = None
+                        last_top_str = None
+                elif ch == '[':
+                    bracket_depth += 1
+                    if brace_depth == 1 and bracket_depth == 1:
+                        active_list = pending_key if pending_key in ("owned", "closedSessions") else None
+                elif ch == ']':
+                    if bracket_depth > 0:
+                        bracket_depth -= 1
+                    if brace_depth == 1 and bracket_depth == 0:
+                        active_list = None
+                        pending_key = None
+
+
+def open_owned_state_fd(strict=False):
+    """Open owned-frozen.json without following symlinks and verify user ownership."""
     path = owned_state_path()
     my_uid = os.getuid()
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
-        return set(), []
+        return -1, 0
     except OSError:
         if strict:
             raise
-        return set(), []
+        return -1, 0
 
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid:
+            os.close(fd)
             if strict:
                 raise RuntimeError("owned-frozen.json is not a regular user-owned file")
-            return set(), []
-        if st.st_size > MAX_OWNED_STATE_BYTES:
-            if strict:
-                raise RuntimeError("owned-frozen.json exceeds size bound")
-            return set(), []
+            return -1, 0
+        return fd, st.st_size
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def read_owned_state_safe(strict=False, allow_oversized=False, live_filter=None):
+    """Read owned-frozen.json safely without following symlinks.
+
+    Normal files (<= 128 KiB) are parsed with json.loads. Legacy oversized files
+    (> 128 KiB) are streamed in 64 KiB chunks when allow_oversized=True so thaw
+    and recovery paths can always resume previously frozen processes and compact
+    the file back under 128 KiB.
+    """
+    fd, size = open_owned_state_fd(strict=strict)
+    if fd < 0:
+        return set(), []
+
+    try:
+        if size > MAX_OWNED_STATE_BYTES:
+            if not allow_oversized:
+                if strict:
+                    raise RuntimeError("owned-frozen.json exceeds size bound")
+                return set(), []
+            owned = set()
+            closed_dq = collections.deque(maxlen=MAX_CLOSED_SESSIONS)
+            with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+                fd = -1
+                for kind, val in iter_owned_state_stream(f):
+                    if kind == "owned":
+                        if live_filter is None or live_filter(val):
+                            owned.add(val)
+                    else:
+                        closed_dq.append(val)
+            return owned, list(closed_dq)
+
         with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
             fd = -1
             raw = f.read(MAX_OWNED_STATE_BYTES + 1)
-        if len(raw.encode("utf-8")) > MAX_OWNED_STATE_BYTES:
-            if strict:
-                raise RuntimeError("owned-frozen.json exceeds size bound")
-            return set(), []
+            if len(raw.encode("utf-8")) > MAX_OWNED_STATE_BYTES:
+                if not allow_oversized:
+                    if strict:
+                        raise RuntimeError("owned-frozen.json exceeds size bound")
+                    return set(), []
+                f.seek(0)
+                owned = set()
+                closed_dq = collections.deque(maxlen=MAX_CLOSED_SESSIONS)
+                for kind, val in iter_owned_state_stream(f):
+                    if kind == "owned":
+                        if live_filter is None or live_filter(val):
+                            owned.add(val)
+                    else:
+                        closed_dq.append(val)
+                return owned, list(closed_dq)
+
         data = json.loads(raw)
         if not isinstance(data, dict):
             return set(), []
@@ -185,7 +347,9 @@ def read_owned_state_safe(strict=False):
         if isinstance(raw_owned, list):
             for item in raw_owned:
                 if isinstance(item, str) and parse_valid_spec(item) is not None:
-                    owned.add(item.strip())
+                    spec = item.strip()
+                    if live_filter is None or live_filter(spec):
+                        owned.add(spec)
         closed = []
         raw_closed = data.get("closedSessions")
         if isinstance(raw_closed, list):
@@ -564,7 +728,6 @@ def sample_command():
     cpu_temp = read_cpu_temp()
     clients = read_hypr_clients()
     ports_by_pid = read_listening_ports()
-    owned_frozen_set, _ = read_owned_state_safe(strict=False)
 
     # Map Hyprland windows by root PID
     win_by_pid = {}
@@ -600,6 +763,20 @@ def sample_command():
             continue
         st["uid"] = read_proc_uid(pid)
         procs[pid] = st
+
+    def is_live_own_in_procs(spec):
+        parsed = parse_valid_spec(spec)
+        if not parsed:
+            return False
+        opid, ostart = parsed
+        ost = procs.get(opid)
+        return bool(ost and ost["starttime"] == ostart and ost["uid"] == my_uid)
+
+    owned_frozen_set, _ = read_owned_state_safe(
+        strict=False,
+        allow_oversized=True,
+        live_filter=is_live_own_in_procs,
+    )
 
     # Walk ppid chain to associate child processes with their Hyprland window
     def find_window_ancestor(pid):
@@ -799,7 +976,9 @@ def signal_via_pidfd(spec, action, sig, my_uid, my_pid, my_ppid, owned_set=None,
     try:
         try:
             pidfd = os.pidfd_open(pid, 0)
-        except ProcessLookupError:
+        except (ProcessLookupError, FileNotFoundError):
+            # ESRCH: PID does not exist. ENOENT (Linux 6.9+): PID was reused by
+            # a non-leader thread (TID), so the original process is gone.
             return "gone"
         except OSError:
             return "failed"
@@ -934,18 +1113,39 @@ def owned_command():
     lock_fd = -1
     try:
         lock_fd = open_owned_lock()
-        owned, closed = read_owned_state_safe(strict=True)
-        live = set()
-        for spec in owned:
+        dropped_any = False
+
+        def is_live_own(spec):
+            nonlocal dropped_any
             parsed = parse_valid_spec(spec)
             if not parsed:
-                continue
+                dropped_any = True
+                return False
             pid, expected_start = parsed
             st = parse_proc_stat(pid)
             if st and st["starttime"] == expected_start and read_proc_uid(pid) == my_uid:
-                live.add(spec)
-        if live != owned:
-            write_owned_state_atomic(live, closed)
+                return True
+            dropped_any = True
+            return False
+
+        fd_check, file_size = open_owned_state_fd(strict=True)
+        if fd_check >= 0:
+            os.close(fd_check)
+        was_oversized = (file_size > MAX_OWNED_STATE_BYTES)
+
+        live, closed = read_owned_state_safe(
+            strict=True,
+            allow_oversized=True,
+            live_filter=is_live_own,
+        )
+        if dropped_any or was_oversized:
+            try:
+                write_owned_state_atomic(live, closed)
+            except RecoveryLimitError:
+                # If the live set itself exceeds 128 KiB from a legacy file,
+                # preserve the file intact so thaw-owned can still stream and
+                # resume every recorded process.
+                pass
         sys.stdout.write(json.dumps({"ok": True, "owned": sorted(live)}, separators=(",", ":")))
     except Exception:
         sys.stdout.write(json.dumps({"ok": False, "owned": []}, separators=(",", ":")))
@@ -984,7 +1184,7 @@ def signal_command(action, specs, session_id=None):
     owned = set()
     try:
         lock_fd = open_owned_lock()
-        owned, closed = read_owned_state_safe(strict=True)
+        owned, closed = read_owned_state_safe(strict=True, allow_oversized=True)
 
         if action == "stop" and (ABORT_REQUESTED or (session_id and session_id in closed)):
             sys.stdout.write(json.dumps({
@@ -1059,7 +1259,13 @@ def signal_command(action, specs, session_id=None):
                     # never add an externally-stopped process into owned.
         finally:
             if dirty:
-                write_owned_state_atomic(owned, closed)
+                try:
+                    write_owned_state_atomic(owned, closed)
+                except RecoveryLimitError:
+                    # Legacy oversized file still above 128 KiB after partial
+                    # cont/term: preserve existing file so remaining targets
+                    # stay recoverable via thaw-owned.
+                    pass
 
         sys.stdout.write(json.dumps({
             "ok": True,
@@ -1106,7 +1312,71 @@ def thaw_owned_command(session_id=None, wait_pid=0):
     owned = set()
     try:
         lock_fd = open_owned_lock()
-        owned, closed = read_owned_state_safe(strict=True)
+        fd, file_size = open_owned_state_fd(strict=True)
+
+        if fd >= 0 and file_size > MAX_OWNED_STATE_BYTES:
+            # Legacy oversized recovery path: stream owned specs in 64 KiB
+            # chunks so every previously frozen process is resumed without
+            # failing the 128 KiB cap, then compact the file back <= 128 KiB.
+            closed_dq = collections.deque(maxlen=MAX_CLOSED_SESSIONS)
+            seen_failed = set()
+            gone_count = 0
+            try:
+                with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+                    fd = -1
+                    for kind, val in iter_owned_state_stream(f):
+                        if kind == "closed":
+                            closed_dq.append(val)
+                            continue
+                        outcome = signal_via_pidfd(val, "cont", signal.SIGCONT, my_uid, my_pid, my_ppid)
+                        if outcome == "confirmed":
+                            confirmed.append(val)
+                            owned.discard(val)
+                        elif outcome == "gone":
+                            gone_count += 1
+                            if len(gone) < 4096:
+                                gone.append(val)
+                            owned.discard(val)
+                        else:
+                            if val not in seen_failed:
+                                seen_failed.add(val)
+                                failed.append(val)
+                            owned.add(val)
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+            closed = list(closed_dq)
+            if session_id and session_id not in closed:
+                closed.append(session_id)
+                closed = closed[-MAX_CLOSED_SESSIONS:]
+            try:
+                write_owned_state_atomic(owned, closed)
+            except RecoveryLimitError:
+                if session_id:
+                    try:
+                        write_owned_state_atomic(owned, [session_id])
+                    except RecoveryLimitError:
+                        pass
+
+            sys.stdout.write(json.dumps({
+                "ok": True,
+                "action": "thaw-owned",
+                "confirmed": confirmed,
+                "gone": gone,
+                "goneCount": gone_count,
+                "failed": failed,
+                "owned": sorted(owned),
+            }, separators=(",", ":")))
+            return
+
+        if fd >= 0:
+            os.close(fd)
+
+        owned, closed = read_owned_state_safe(strict=True, allow_oversized=True)
 
         # Fence off the unloading session immediately so any slow-starting stop
         # job from that session aborts before signaling a single process.
